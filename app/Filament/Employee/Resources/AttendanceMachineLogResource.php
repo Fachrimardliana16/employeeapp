@@ -284,9 +284,14 @@ class AttendanceMachineLogResource extends Resource
 
                         if ($data['report_type'] === 'log_excel') {
                             $query = AttendanceMachineLog::query()
-                                ->with(['machine.officeLocation', 'employee'])
-                                ->when($data['from_date'], fn($q, $date) => $q->whereDate('timestamp', '>=', $date))
-                                ->when($data['to_date'], fn($q, $date) => $q->whereDate('timestamp', '<=', $date))
+                                ->select(['id', 'attendance_machine_id', 'pin', 'timestamp', 'type'])
+                                ->with([
+                                    'machine:id,name,master_office_location_id',
+                                    'machine.officeLocation:id,name',
+                                    'employee:id,pin,name',
+                                ])
+                                ->when($data['from_date'], fn($q, $date) => $q->where('timestamp', '>=', \Carbon\Carbon::parse($date)->startOfDay()))
+                                ->when($data['to_date'], fn($q, $date) => $q->where('timestamp', '<=', \Carbon\Carbon::parse($date)->endOfDay()))
                                 ->when($data['employee_id'], function ($q, $ids) {
                                     $ids = is_array($ids) ? $ids : [$ids];
                                     $pins = \App\Models\Employee::whereIn('id', $ids)->pluck('pin')->filter()->toArray();

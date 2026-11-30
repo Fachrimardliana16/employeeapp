@@ -257,7 +257,9 @@ Route::middleware(['auth'])->group(function () {
         ];
 
         // 2. Fetch Employees
-        $query = \App\Models\Employee::with(['position', 'employmentStatus', 'department', 'subDepartment']);
+        $query = \App\Models\Employee::query()
+            ->select(['id', 'name', 'pin', 'position_id', 'employment_status_id', 'department_id', 'sub_department_id'])
+            ->with(['position:id,name', 'employmentStatus:id,name', 'department:id,name', 'subDepartment:id,name']);
         if (!empty($employeeIds)) {
             $query->whereIn('id', $employeeIds);
         } elseif (!empty($scopedMachineIds)) {
@@ -277,180 +279,183 @@ Route::middleware(['auth'])->group(function () {
         }
         $employees = $query->get();
 
-        $logsQuery = \App\Models\AttendanceMachineLog::query()
-            ->with(['machine.officeLocation', 'employee'])
-            ->whereBetween('timestamp', [$fromDate, $toDate]);
+        // 3. Pre-fetch all logs in ONE query (avoid N+1 per employee)
+        $employeePins = $employees->pluck('pin')->filter()->unique()->values()->all();
+        $logsByPinAndDate = [];
 
-        if (!empty($scopedMachineIds)) {
-            $logsQuery->whereIn('attendance_machine_id', $scopedMachineIds);
-        }
+        if (!empty($employeePins)) {
+            $logsQuery = \App\Models\AttendanceMachineLog::query()
+                ->select(['id', 'pin', 'timestamp', 'type', 'attendance_machine_id'])
+                ->whereBetween('timestamp', [$fromDate, $toDate])
+                ->whereIn('pin', $employeePins);
 
-        if (!empty($employeeIds)) {
-            $pins = \App\Models\Employee::whereIn('id', $employeeIds)->pluck('pin')->filter()->toArray();
-            if (!empty($pins)) {
-                $logsQuery->whereIn('pin', $pins);
-            } else {
-                $logsQuery->whereRaw('1 = 0');
+            if (!empty($scopedMachineIds)) {
+                $logsQuery->whereIn('attendance_machine_id', $scopedMachineIds);
+            }
+
+            foreach ($logsQuery->orderBy('timestamp', 'asc')->toBase()->get() as $log) {
+                $ts = (string) $log->timestamp;
+                $dateStr = substr($ts, 0, 10);
+                $timeStr = substr($ts, 11, 8);
+                $typeStr = (string) $log->type;
+
+                if (!isset($logsByPinAndDate[$log->pin][$dateStr])) {
+                    $logsByPinAndDate[$log->pin][$dateStr] = [
+                        'first_in' => null,
+                        'last_out' => null,
+                    ];
+                }
+
+                if (in_array($typeStr, ['0', '3', '4'], true) && $logsByPinAndDate[$log->pin][$dateStr]['first_in'] === null) {
+                    $logsByPinAndDate[$log->pin][$dateStr]['first_in'] = $timeStr;
+                } elseif ($typeStr === '1') {
+                    $logsByPinAndDate[$log->pin][$dateStr]['last_out'] = $timeStr;
+                }
             }
         }
 
-        // 3. Fetch Special Schedules for the range
-        $specialSchedules = \App\Models\AttendanceSpecialSchedule::whereBetween('date', [$fromDate, $toDate])
+        // 4. Pre-fetch all approved permissions in ONE query (avoid N*M queries inside loop)
+        $employeeIdsForPerm = $employees->pluck('id')->all();
+        $fromDateStr = $fromDate->toDateString();
+        $toDateStr = $toDate->toDateString();
+        $leaveDatesByEmployee = [];
+
+        if (!empty($employeeIdsForPerm)) {
+            $permissions = \App\Models\EmployeePermission::query()
+                ->select(['employee_id', 'start_permission_date', 'end_permission_date'])
+                ->whereIn('employee_id', $employeeIdsForPerm)
+                ->where('approval_status', 'approved')
+                ->where('start_permission_date', '<=', $toDateStr)
+                ->where('end_permission_date', '>=', $fromDateStr)
+                ->toBase()
+                ->get();
+
+            foreach ($permissions as $perm) {
+                $start = max($fromDateStr, substr((string) $perm->start_permission_date, 0, 10));
+                $end = min($toDateStr, substr((string) $perm->end_permission_date, 0, 10));
+                $cursor = \Carbon\Carbon::parse($start);
+                $endCarbon = \Carbon\Carbon::parse($end);
+                while ($cursor <= $endCarbon) {
+                    $leaveDatesByEmployee[$perm->employee_id][$cursor->toDateString()] = true;
+                    $cursor->addDay();
+                }
+            }
+        }
+
+        // 5. Fetch Special Schedules for the range
+        $specialSchedules = \App\Models\AttendanceSpecialSchedule::query()
+            ->select(['employee_id', 'date', 'is_working'])
+            ->whereBetween('date', [$fromDateStr, $toDateStr])
             ->get()
             ->groupBy('employee_id');
+
+        // 6. Pre-compute calendar days and schedule thresholds ONCE
+        $activeDaySet = array_flip($activeDayNames);
+        $calendarDays = [];
+        $cursorDate = $fromDate->copy();
+        while ($cursorDate <= $toDate) {
+            $dayEng = strtolower($cursorDate->format('l'));
+            $dayInd = $dayMap[$dayEng] ?? $dayEng;
+            $calendarDays[] = [
+                'date' => $cursorDate->toDateString(),
+                'day_ind' => $dayInd,
+                'is_default_work' => isset($activeDaySet[$dayInd]),
+            ];
+            $cursorDate->addDay();
+        }
+
+        $scheduleLimits = [];
+        foreach ($allSchedules as $dayKey => $schedule) {
+            $lateLimit = $schedule->late_threshold ?: $schedule->check_in_end;
+            $scheduleLimits[$dayKey] = [
+                'late_limit' => $lateLimit,
+                'check_out_start' => $schedule->check_out_start,
+            ];
+        }
 
         $summaries = collect();
 
         foreach ($employees as $employee) {
-            $empSpecialSchedules = $specialSchedules->get($employee->id, collect())->keyBy(function($item) {
-                return $item->date->toDateString();
-            });
+            $empSpecialMap = [];
+            foreach ($specialSchedules->get($employee->id, collect()) as $sp) {
+                $empSpecialMap[$sp->date->toDateString()] = (bool) $sp->is_working;
+            }
 
-            // Calculate Working Days count for summary context
+            $empLogs = $logsByPinAndDate[$employee->pin] ?? [];
+            $empLeaves = $leaveDatesByEmployee[$employee->id] ?? [];
+
             $empTotalWorkingDays = 0;
-            $checkDate = $fromDate->copy();
-            while ($checkDate <= $toDate) {
-                $dayInd = $dayMap[strtolower($checkDate->format('l'))] ?? strtolower($checkDate->format('l'));
-                if ($empSpecialSchedules->has($checkDate->toDateString())) {
-                    if ($empSpecialSchedules->get($checkDate->toDateString())->is_working) $empTotalWorkingDays++;
-                } elseif (in_array($dayInd, $activeDayNames)) {
-                    $empTotalWorkingDays++;
-                }
-                $checkDate->addDay();
-            }
+            $presentCount = 0;
+            $absentCount = 0;
+            $lateCount = 0;
+            $earlyCount = 0;
+            $onTimeCount = 0;
+            $leaveCount = 0;
 
-            // --- LOGIKA BARU: DETAIL BUKTI ---
-            
-            $presentDetails = collect();
-            $absentDetails = collect();
-            $lateDetails = collect();
-            $earlyDetails = collect();
-            $onTimeDetails = collect();
-            $leaveDetails = collect();
+            foreach ($calendarDays as $calDay) {
+                $dateStr = $calDay['date'];
+                $dayInd = $calDay['day_ind'];
+                $isWork = array_key_exists($dateStr, $empSpecialMap)
+                    ? $empSpecialMap[$dateStr]
+                    : $calDay['is_default_work'];
 
-            // 1. Gather all actual logs for present dates
-            $allLogs = (clone $logsQuery)
-                ->where('pin', $employee->pin)
-                ->get()
-                ->groupBy(fn($item) => $item->timestamp->toDateString());
-
-            // 2. Iterate Calendar to find Absences & Details
-            $currentDate = $fromDate->copy();
-            while ($currentDate <= $toDate) {
-                $dateStr = $currentDate->toDateString();
-                $dayEng = strtolower($currentDate->format('l'));
-                $dayInd = $dayMap[$dayEng] ?? $dayEng;
-                
-                // Identify if it's a working day
-                $isWork = false;
-                if ($empSpecialSchedules->has($dateStr)) {
-                    $isWork = $empSpecialSchedules->get($dateStr)->is_working;
-                } else {
-                    $isWork = in_array($dayInd, $activeDayNames);
+                if (!$isWork) {
+                    continue;
                 }
 
-                if ($isWork) {
-                    // Check if employee has approved leave on this day
-                    $hasLeave = \App\Models\EmployeePermission::where('employee_id', $employee->id)
-                        ->where('approval_status', 'approved')
-                        ->where('start_permission_date', '<=', $dateStr)
-                        ->where('end_permission_date', '>=', $dateStr)
-                        ->exists();
+                $empTotalWorkingDays++;
 
-                    if ($hasLeave) {
-                        $leaveDetails->push(['date' => $dateStr, 'day' => $dayInd]);
-                    } else {
-                        // Check presence logs
-                        if ($allLogs->has($dateStr)) {
-                            $dayLogs = $allLogs->get($dateStr);
-                            $inLog = $dayLogs->whereIn('type', ['0', '3', '4'])->sortBy('timestamp')->first(); // First In
-                            $outLog = $dayLogs->where('type', '1')->sortByDesc('timestamp')->first(); // Last Out
+                if (isset($empLeaves[$dateStr])) {
+                    $leaveCount++;
+                    continue;
+                }
 
-                            if ($inLog && $outLog) {
-                                $presentDetails->push([
-                                    'date' => $dateStr,
-                                    'day' => $dayInd,
-                                    'time' => $inLog->timestamp->format('H:i:s'),
-                                    'machine' => $inLog->machine?->name ?? 'Mesin'
-                                ]);
+                $dayLog = $empLogs[$dateStr] ?? null;
+                if ($dayLog && $dayLog['first_in'] !== null && $dayLog['last_out'] !== null) {
+                    $presentCount++;
+                    $inTime = $dayLog['first_in'];
+                    $outTime = $dayLog['last_out'];
+                    $limits = $scheduleLimits[$dayInd] ?? null;
 
-                                // Check Lateness
-                                $schedule = $allSchedules->get($dayInd);
-                                if ($schedule) {
-                                    $limit = $schedule->late_threshold ?: $schedule->check_in_end;
-                                    
-                                    if ($limit && $inLog->timestamp->format('H:i:s') > $limit) {
-                                        $startTime = \Carbon\Carbon::parse($limit);
-                                        $endTime = \Carbon\Carbon::parse($inLog->timestamp->format('H:i:s'));
-                                        $diffInMinutes = $endTime->diffInMinutes($startTime);
-
-                                        $lateDetails->push([
-                                            'date' => $dateStr,
-                                            'day' => $dayInd,
-                                            'time' => $inLog->timestamp->format('H:i:s'),
-                                            'limit' => $limit,
-                                            'duration' => $diffInMinutes
-                                        ]);
-                                    } else {
-                                        $onTimeDetails->push([
-                                            'date' => $dateStr,
-                                            'day' => $dayInd,
-                                            'time' => $inLog->timestamp->format('H:i:s')
-                                        ]);
-                                    }
-
-                                    // Check Early Leave
-                                    if ($schedule->check_out_start) {
-                                        if ($outLog->timestamp->format('H:i:s') < $schedule->check_out_start) {
-                                            $earlyDetails->push([
-                                                'date' => $dateStr,
-                                                'day' => $dayInd,
-                                                'time' => $outLog->timestamp->format('H:i:s'),
-                                                'limit' => $schedule->check_out_start
-                                            ]);
-                                        }
-                                    }
-                                } else {
-                                    $onTimeDetails->push(['date' => $dateStr, 'day' => $dayInd, 'time' => $inLog->timestamp->format('H:i:s')]);
-                                }
-                            } else {
-                                // Missing In or Out = Absent
-                                $absentDetails->push(['date' => $dateStr, 'day' => $dayInd]);
-                            }
+                    if ($limits) {
+                        $lateLimit = $limits['late_limit'];
+                        if ($lateLimit && $inTime > $lateLimit) {
+                            $lateCount++;
                         } else {
-                            $absentDetails->push(['date' => $dateStr, 'day' => $dayInd]);
+                            $onTimeCount++;
                         }
+
+                        $checkOutStart = $limits['check_out_start'];
+                        if ($checkOutStart && $outTime < $checkOutStart) {
+                            $earlyCount++;
+                        }
+                    } else {
+                        $onTimeCount++;
                     }
+                } else {
+                    $absentCount++;
                 }
-                $currentDate->addDay();
             }
 
-            $denom = max(1, $empTotalWorkingDays - $leaveDetails->count());
-            $performanceScore = $presentDetails->count() - $lateDetails->count() - $earlyDetails->count();
+            $denom = max(1, $empTotalWorkingDays - $leaveCount);
+            $performanceScore = $presentCount - $lateCount - $earlyCount;
             $presencePerformancePct = round((max(0, $performanceScore) / $denom) * 100, 1);
 
             $summaries->push((object)[
                 'employee' => $employee,
                 'total_working_days' => $empTotalWorkingDays,
-                'effective_working_days' => max(0, $empTotalWorkingDays - $leaveDetails->count()),
-                'present' => $presentDetails->count(),
-                'presence_pct' => round(($presentDetails->count() / $denom) * 100, 1),
-                'absent' => $absentDetails->count(),
-                'absent_pct' => round(($absentDetails->count() / $denom) * 100, 1),
-                'late' => $lateDetails->count(),
-                'late_pct' => round(($lateDetails->count() / $denom) * 100, 1),
-                'early' => $earlyDetails->count(),
-                'early_pct' => round(($earlyDetails->count() / $denom) * 100, 1),
-                'on_time' => $onTimeDetails->count(),
-                'accuracy_pct' => $presencePerformancePct, // This is the new Performance Pct
-                'leave' => $leaveDetails->count(),
-                // Detail Lists for Proof Tables
-                'present_list' => $presentDetails,
-                'absent_list' => $absentDetails,
-                'late_list' => $lateDetails,
-                'early_list' => $earlyDetails,
-                'on_time_list' => $onTimeDetails,
-                'leave_list' => $leaveDetails,
+                'effective_working_days' => max(0, $empTotalWorkingDays - $leaveCount),
+                'present' => $presentCount,
+                'presence_pct' => round(($presentCount / $denom) * 100, 1),
+                'absent' => $absentCount,
+                'absent_pct' => round(($absentCount / $denom) * 100, 1),
+                'late' => $lateCount,
+                'late_pct' => round(($lateCount / $denom) * 100, 1),
+                'early' => $earlyCount,
+                'early_pct' => round(($earlyCount / $denom) * 100, 1),
+                'on_time' => $onTimeCount,
+                'accuracy_pct' => $presencePerformancePct,
+                'leave' => $leaveCount,
             ]);
         }
 
@@ -461,8 +466,8 @@ Route::middleware(['auth'])->group(function () {
             'totalWorkingDays' => $summaries->max('total_working_days'), // Use max for display header context
             'singleEmployee' => $request->filled('employee_id') ? (
                 is_array($request->employee_id) 
-                    ? (count($request->employee_id) === 1 ? \App\Models\Employee::find($request->employee_id[0])?->name : "Beberapa Pegawai (" . count($request->employee_id) . " Orang)")
-                    : \App\Models\Employee::find($request->employee_id)?->name
+                    ? (count($request->employee_id) === 1 ? $employees->first()?->name : "Beberapa Pegawai (" . count($request->employee_id) . " Orang)")
+                    : $employees->first()?->name
             ) : false,
             'singleMachine' => !empty($machineNames)
                 ? (count($machineNames) === 1 ? $machineNames[0] : 'Beberapa Mesin (' . count($machineNames) . ' Mesin)')
@@ -504,16 +509,22 @@ Route::middleware(['auth'])->group(function () {
     Route::get('/contract-schedule-report', [\App\Http\Controllers\ReportController::class, 'contractSchedule'])->name('report.contract-schedule');
 
     Route::get('/attendance-logs-report-pdf', function (\Illuminate\Http\Request $request) {
-        $query = \App\Models\AttendanceMachineLog::with(['machine.officeLocation', 'employee'])
-            ->when($request->from_date, fn($q, $date) => $q->whereDate('timestamp', '>=', $date))
-            ->when($request->to_date, fn($q, $date) => $q->whereDate('timestamp', '<=', $date))
+        $query = \App\Models\AttendanceMachineLog::query()
+            ->select(['id', 'attendance_machine_id', 'pin', 'timestamp', 'type'])
+            ->with([
+                'machine:id,name,master_office_location_id',
+                'machine.officeLocation:id,name',
+                'employee:id,pin,name',
+            ])
+            ->when($request->from_date, fn($q, $date) => $q->where('timestamp', '>=', \Carbon\Carbon::parse($date)->startOfDay()))
+            ->when($request->to_date, fn($q, $date) => $q->where('timestamp', '<=', \Carbon\Carbon::parse($date)->endOfDay()))
             ->when($request->employee_id, function($q, $id) {
                 $ids = is_array($id) ? $id : [$id];
                 $pins = \App\Models\Employee::whereIn('id', $ids)->pluck('pin')->filter()->toArray();
                 if (!empty($pins)) $q->whereIn('pin', $pins);
             })
             ->when($request->attendance_machine_id, fn($q, $id) => $q->where('attendance_machine_id', $id))
-            ->orderBy('timestamp', 'asc'); // Use ASC to process properly for duplicate detection
+            ->orderBy('timestamp', 'asc'); // Ordered ASC so first/last per group can be resolved in O(N)
 
         $records = $query->get();
 
@@ -522,39 +533,38 @@ Route::middleware(['auth'])->group(function () {
             'thursday' => 'KAMIS', 'friday' => 'JUMAT', 'saturday' => 'SABTU', 'sunday' => 'MINGGU',
         ];
 
-        // 1. Identify Duplicates
-        $grouped = $records->groupBy(function($item) {
-            return $item->timestamp->toDateString() . '_' . $item->pin . '_' . $item->type;
-        });
+        // Single-pass O(N) duplicate detection & Indonesian day mapping
+        $seenFirstIn = [];
+        $lastOutLog = [];
 
-        foreach ($grouped as $group) {
-            if ($group->count() > 1) {
-                // Determine primary based on type
-                $type = $group->first()->type;
-                if (in_array((string)$type, ['0', '3', '4'])) {
-                    $primaryId = $group->sortBy('timestamp')->first()->id;
-                } elseif ((string)$type === '1') {
-                    $primaryId = $group->sortByDesc('timestamp')->first()->id;
-                } else {
-                    $primaryId = $group->sortBy('timestamp')->first()->id;
-                }
+        foreach ($records as $log) {
+            $dateStr = $log->timestamp->toDateString();
+            $dayEng = strtolower($log->timestamp->format('l'));
+            $log->hari_indonesia = $dayMap[$dayEng] ?? $dayEng;
 
-                foreach ($group as $log) {
-                    $log->is_record_duplicate = ($log->id !== $primaryId);
+            $typeStr = (string) $log->type;
+            $key = $dateStr . '_' . $log->pin . '_' . $typeStr;
+
+            if ($typeStr === '1') {
+                // For type '1' (KELUAR), the last scan of the day is primary
+                if (isset($lastOutLog[$key])) {
+                    $lastOutLog[$key]->is_record_duplicate = true;
                 }
+                $log->is_record_duplicate = false;
+                $lastOutLog[$key] = $log;
             } else {
-                $group->first()->is_record_duplicate = false;
+                // For type '0', '3', '4', and others, the first scan of the day is primary
+                if (isset($seenFirstIn[$key])) {
+                    $log->is_record_duplicate = true;
+                } else {
+                    $seenFirstIn[$key] = true;
+                    $log->is_record_duplicate = false;
+                }
             }
         }
 
-        // Add Indonesian Day
-        $records->each(function($log) use ($dayMap) {
-            $dayEng = strtolower($log->timestamp->format('l'));
-            $log->hari_indonesia = $dayMap[$dayEng] ?? $dayEng;
-        });
-
         return view('filament.print.attendance-logs', [
-            'records' => $records->sortByDesc('timestamp'), // Re-sort for display
+            'records' => $records->reverse()->values(), // Already sorted ASC by SQL, reverse for DESC display
             'startDate' => $request->from_date,
             'endDate' => $request->to_date,
             'singleEmployee' => $request->filled('employee_id') ? (
