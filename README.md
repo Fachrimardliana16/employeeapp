@@ -30,11 +30,22 @@ Optimasi lanjutan:
 - Untuk shared hosting, heartbeat mesin tidak lagi mengupdate status online pada setiap request (di-throttle), polling `DATA QUERY INFO` dikurangi menjadi 10 menit, dan logging komunikasi sukses disampling agar write DB tidak berlebihan.
 - Ditambahkan cleanup terjadwal riwayat command lama: `attendance:cleanup-command-history`.
 - Parsing ATTLOG dioptimalkan dengan pemrosesan per batch dan cache PIN pegawai per request untuk mengurangi query berulang ke tabel employee.
+- Scheduler absensi sekarang memakai `withoutOverlapping()` dan tidak menjalankan task utama sebagai background process agar tidak memicu lonjakan NPROC saat koneksi ADMS/public IP bermasalah.
+- `attendance:auto-sync` sekarang memiliki guard backlog (`--global-pending-limit`) dan jeda otomatis 15 menit saat semua mesin offline untuk mencegah proses menumpuk.
+- `attendance:auto-process` sekarang dibatasi per batch (`--chunk`) dan kuota per run (`--max-records`) agar beban CPU/RAM lebih stabil.
+- Profil scheduler default saat ini sudah dituning konservatif untuk shared hosting kecil (sekitar RAM 1GB / NPROC 30): sync per batch kecil, backlog limit rendah, dan proses log dibatasi per run.
+- Cleanup log mesin dan log komunikasi dijalankan bertahap (batch delete), bukan delete massal sekali jalan.
 - Interval polling iClock sekarang bisa diatur lewat konfigurasi `.env`:
   - `ADMS_DELAY` (default `5`)
   - `ADMS_TRANS_INTERVAL` (default `5`)
   - `ADMS_ERROR_DELAY` (default `60`)
   - `ADMS_TRANS_TIMES` (default `00:00;14:05`)
+
+Rekomendasi cron di shared hosting (anti-overlap antar menit):
+
+```bash
+* * * * * flock -n /tmp/employeeapp-schedule.lock php /path-ke-project/artisan schedule:run >> /dev/null 2>&1
+```
 
 Setelah pull update:
 
