@@ -334,7 +334,7 @@ Route::middleware(['auth'])->group(function () {
 
         // 2. Fetch Employees
         $query = \App\Models\Employee::query()
-            ->select(['id', 'name', 'pin', 'position_id', 'employment_status_id', 'department_id', 'sub_department_id'])
+            ->select(['id', 'name', 'pin', 'employee_position_id', 'employment_status_id', 'departments_id', 'sub_department_id'])
             ->with(['position:id,name', 'employmentStatus:id,name', 'department:id,name', 'subDepartment:id,name']);
         if (!empty($employeeIds)) {
             $query->whereIn('id', $employeeIds);
