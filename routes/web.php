@@ -250,8 +250,8 @@ Route::middleware(['auth'])->group(function () {
 
         $records = $dailyRecords
             ->sortBy([
-                ['attendance_date', 'asc'],
                 ['employee_name', 'asc'],
+                ['attendance_date', 'asc'],
             ])
             ->values();
         
@@ -669,8 +669,8 @@ Route::middleware(['auth'])->group(function () {
 
         $records = $records
             ->sortBy([
-                ['date', 'desc'],
                 ['employee_name', 'asc'],
+                ['date', 'asc'],
             ])
             ->values();
 
