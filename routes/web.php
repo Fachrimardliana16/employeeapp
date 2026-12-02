@@ -130,6 +130,7 @@ Route::middleware(['auth'])->group(function () {
         $records = $query->orderBy('attendance_time', 'asc')->get();
 
         // Integrate Approved Permissions (Leaves)
+        $permissionDailyRows = collect();
         if ($request->filled('from_date') && $request->filled('to_date')) {
             $permissionQuery = \App\Models\EmployeePermission::where('approval_status', 'approved')
                 ->with(['employee', 'permission'])
@@ -158,26 +159,101 @@ Route::middleware(['auth'])->group(function () {
                 $period = \Carbon\CarbonPeriod::create($startDate, $endDate);
 
                 foreach ($period as $date) {
-                    $records->push((object)[
+                    $permissionDailyRows->push((object)[
                         'id' => 'perm_' . $permission->id . '_' . $date->format('Ymd'),
-                        'attendance_time' => $date->startOfDay(),
+                        'attendance_date' => $date->copy()->startOfDay(),
                         'employee_name' => $permission->employee->name ?? 'Pegawai',
                         'pin' => $permission->employee->pin ?? '-',
-                        'state' => 'permission',
-                        'attendance_status' => 'on_time',
+                        'check_in_time' => null,
+                        'check_out_time' => null,
+                        'check_in_status' => null,
+                        'check_out_status' => null,
+                        'check_in_distance' => null,
+                        'check_out_distance' => null,
+                        'location_name' => '-',
+                        'is_permission' => true,
                         'permission_name' => $permission->permission->name ?? 'Izin/Cuti',
-                        'officeLocation' => (object)['name' => '-'],
-                        'distance_from_office' => null,
-                        'is_within_radius' => true,
                     ]);
                 }
             }
-            
-            // Re-sort records by attendance_time
-            $records = $records->sortBy(function($record) {
-                return \Carbon\Carbon::parse($record->attendance_time)->timestamp;
-            });
         }
+
+        // Aggregate attendance into 1 row per employee per date (Masuk + Pulang in same row)
+        $dailyRecords = collect();
+        foreach ($records as $record) {
+            $attendanceDate = \Carbon\Carbon::parse($record->attendance_time)->startOfDay();
+            $dateKey = $attendanceDate->toDateString();
+            $pinKey = (string) ($record->pin ?? '-');
+            $nameKey = (string) ($record->employee_name ?? '-');
+            $groupKey = $pinKey . '|' . $nameKey . '|' . $dateKey;
+
+            if (!$dailyRecords->has($groupKey)) {
+                $dailyRecords->put($groupKey, (object) [
+                    'id' => $groupKey,
+                    'attendance_date' => $attendanceDate,
+                    'employee_name' => $record->employee_name,
+                    'pin' => $record->pin,
+                    'check_in_time' => null,
+                    'check_out_time' => null,
+                    'check_in_status' => null,
+                    'check_out_status' => null,
+                    'check_in_distance' => null,
+                    'check_out_distance' => null,
+                    'location_name' => $record->officeLocation->name ?? '-',
+                    'is_permission' => false,
+                    'permission_name' => null,
+                ]);
+            }
+
+            $dailyRow = $dailyRecords->get($groupKey);
+            $attendanceTime = \Carbon\Carbon::parse($record->attendance_time)->format('H:i');
+
+            if (in_array($record->state, ['in', 'check_in', 'dl_in', 'ot_in'], true)) {
+                if ($dailyRow->check_in_time === null || $attendanceTime < $dailyRow->check_in_time) {
+                    $dailyRow->check_in_time = $attendanceTime;
+                    $dailyRow->check_in_status = $record->attendance_status;
+                    $dailyRow->check_in_distance = $record->distance_from_office;
+                }
+            }
+
+            if (in_array($record->state, ['out', 'check_out', 'dl_out', 'ot_out'], true)) {
+                if ($dailyRow->check_out_time === null || $attendanceTime > $dailyRow->check_out_time) {
+                    $dailyRow->check_out_time = $attendanceTime;
+                    $dailyRow->check_out_status = $record->attendance_status;
+                    $dailyRow->check_out_distance = $record->distance_from_office;
+                }
+            }
+
+            if (($dailyRow->location_name === '-' || $dailyRow->location_name === null) && isset($record->officeLocation)) {
+                $dailyRow->location_name = $record->officeLocation->name ?? '-';
+            }
+        }
+
+        // Add permission days that have no attendance row
+        foreach ($permissionDailyRows as $permissionDailyRow) {
+            $permissionDate = \Carbon\Carbon::parse($permissionDailyRow->attendance_date)->toDateString();
+            $permissionPin = (string) ($permissionDailyRow->pin ?? '-');
+            $permissionName = (string) ($permissionDailyRow->employee_name ?? '-');
+            $permissionKey = $permissionPin . '|' . $permissionName . '|' . $permissionDate;
+
+            if (!$dailyRecords->has($permissionKey)) {
+                $dailyRecords->put($permissionKey, $permissionDailyRow);
+                continue;
+            }
+
+            $existingRow = $dailyRecords->get($permissionKey);
+            if ($existingRow->permission_name === null) {
+                $existingRow->permission_name = $permissionDailyRow->permission_name;
+                $existingRow->is_permission = true;
+            }
+        }
+
+        $records = $dailyRecords
+            ->sortBy([
+                ['attendance_date', 'asc'],
+                ['employee_name', 'asc'],
+            ])
+            ->values();
         
         if ($request->filled('employee_id')) {
             $ids = is_array($request->employee_id) ? $request->employee_id : [$request->employee_id];
@@ -524,47 +600,82 @@ Route::middleware(['auth'])->group(function () {
                 if (!empty($pins)) $q->whereIn('pin', $pins);
             })
             ->when($request->attendance_machine_id, fn($q, $id) => $q->where('attendance_machine_id', $id))
-            ->orderBy('timestamp', 'asc'); // Ordered ASC so first/last per group can be resolved in O(N)
+            ->orderBy('timestamp', 'asc');
 
-        $records = $query->get();
+        $logs = $query->get();
 
         $dayMap = [
             'monday' => 'SENIN', 'tuesday' => 'SELASA', 'wednesday' => 'RABU',
             'thursday' => 'KAMIS', 'friday' => 'JUMAT', 'saturday' => 'SABTU', 'sunday' => 'MINGGU',
         ];
 
-        // Single-pass O(N) duplicate detection & Indonesian day mapping
-        $seenFirstIn = [];
-        $lastOutLog = [];
+        $inTypes = ['0', '3', '4'];
+        $outTypes = ['1', '2', '5'];
+        $records = collect();
 
-        foreach ($records as $log) {
+        foreach ($logs as $log) {
             $dateStr = $log->timestamp->toDateString();
             $dayEng = strtolower($log->timestamp->format('l'));
-            $log->hari_indonesia = $dayMap[$dayEng] ?? $dayEng;
+            $dayInd = $dayMap[$dayEng] ?? strtoupper($dayEng);
+            $pin = (string) $log->pin;
+            $employeeName = $log->employee->name ?? 'TIDAK TERDAFTAR';
+            $groupKey = $pin . '|' . $employeeName . '|' . $dateStr;
+            $timeValue = $log->timestamp->format('H:i:s');
+            $type = (string) $log->type;
 
-            $typeStr = (string) $log->type;
-            $key = $dateStr . '_' . $log->pin . '_' . $typeStr;
+            if (!$records->has($groupKey)) {
+                $records->put($groupKey, (object) [
+                    'date' => $dateStr,
+                    'hari_indonesia' => $dayInd,
+                    'pin' => $log->pin,
+                    'employee_name' => $employeeName,
+                    'check_in_time' => null,
+                    'check_out_time' => null,
+                    'check_in_source_type' => null,
+                    'check_out_source_type' => null,
+                    'machine_name' => $log->machine?->name ?? '-',
+                    'office_location_name' => $log->machine?->officeLocation?->name ?? '-',
+                ]);
+            }
 
-            if ($typeStr === '1') {
-                // For type '1' (KELUAR), the last scan of the day is primary
-                if (isset($lastOutLog[$key])) {
-                    $lastOutLog[$key]->is_record_duplicate = true;
+            $row = $records->get($groupKey);
+
+            if (in_array($type, $inTypes, true)) {
+                if ($row->check_in_time === null || $timeValue < $row->check_in_time) {
+                    $row->check_in_time = $timeValue;
+                    $row->check_in_source_type = $type;
+                    if (($row->machine_name ?? '-') === '-') {
+                        $row->machine_name = $log->machine?->name ?? '-';
+                    }
+                    if (($row->office_location_name ?? '-') === '-') {
+                        $row->office_location_name = $log->machine?->officeLocation?->name ?? '-';
+                    }
                 }
-                $log->is_record_duplicate = false;
-                $lastOutLog[$key] = $log;
-            } else {
-                // For type '0', '3', '4', and others, the first scan of the day is primary
-                if (isset($seenFirstIn[$key])) {
-                    $log->is_record_duplicate = true;
-                } else {
-                    $seenFirstIn[$key] = true;
-                    $log->is_record_duplicate = false;
+            }
+
+            if (in_array($type, $outTypes, true)) {
+                if ($row->check_out_time === null || $timeValue > $row->check_out_time) {
+                    $row->check_out_time = $timeValue;
+                    $row->check_out_source_type = $type;
+                    if (($row->machine_name ?? '-') === '-') {
+                        $row->machine_name = $log->machine?->name ?? '-';
+                    }
+                    if (($row->office_location_name ?? '-') === '-') {
+                        $row->office_location_name = $log->machine?->officeLocation?->name ?? '-';
+                    }
                 }
             }
         }
 
+        $records = $records
+            ->sortBy([
+                ['date', 'desc'],
+                ['employee_name', 'asc'],
+            ])
+            ->values();
+
         return view('filament.print.attendance-logs', [
-            'records' => $records->reverse()->values(), // Already sorted ASC by SQL, reverse for DESC display
+            'records' => $records,
             'startDate' => $request->from_date,
             'endDate' => $request->to_date,
             'singleEmployee' => $request->filled('employee_id') ? (
