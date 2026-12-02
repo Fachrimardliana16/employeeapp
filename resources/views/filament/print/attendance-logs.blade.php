@@ -60,8 +60,8 @@
             </div>
             <div class="text-right space-y-1">
                 <div class="flex gap-1 justify-end">
-                    <span class="font-bold">Total Rekaman</span>
-                    <span>: {{ count($records) }} Log</span>
+                    <span class="font-bold">Total Baris Rekap</span>
+                    <span>: {{ count($records) }} Hari</span>
                 </div>
                 <div class="text-[9px] italic text-gray-500">Dicetak melalui Sistem Informasi Kepegawaian (SIP)</div>
             </div>
@@ -77,48 +77,51 @@
                         <th class="px-2 py-1.5 border border-slate-400 w-16 text-center">HARI</th>
                         <th class="px-2 py-1.5 border border-slate-400 w-12 text-center">PIN</th>
                         <th class="px-2 py-1.5 border border-slate-400 text-left">NAMA PEGAWAI</th>
-                        <th class="px-2 py-1.5 border border-slate-400 w-16 text-center">JAM</th>
-                        <th class="px-2 py-1.5 border border-slate-400 w-24 text-center">TIPE LOG</th>
+                        <th class="px-2 py-1.5 border border-slate-400 w-16 text-center">JAM MASUK</th>
+                        <th class="px-2 py-1.5 border border-slate-400 w-16 text-center">JAM PULANG</th>
+                        <th class="px-2 py-1.5 border border-slate-400 w-20 text-center">STATUS HARIAN</th>
                         <th class="px-2 py-1.5 border border-slate-400 text-center">LOKASI/MESIN</th>
                         <th class="px-2 py-1.5 border border-slate-400 w-16 text-center">KET.</th>
                     </tr>
                 </thead>
                 <tbody class="text-[9px]">
                     @forelse($records as $index => $log)
-                    <tr class="{{ $log->is_record_duplicate ? 'bg-slate-50 italic text-slate-400' : '' }}">
+                    @php
+                        $hasIn = !empty($log->check_in_time);
+                        $hasOut = !empty($log->check_out_time);
+                    @endphp
+                    <tr>
                         <td class="px-2 py-1.5 text-center border border-slate-300">{{ $index + 1 }}</td>
-                        <td class="px-2 py-1.5 text-center border border-slate-300 font-mono">{{ $log->timestamp->format('d/m/Y') }}</td>
+                        <td class="px-2 py-1.5 text-center border border-slate-300 font-mono">{{ \Carbon\Carbon::parse($log->date)->format('d/m/Y') }}</td>
                         <td class="px-2 py-1.5 text-center border border-slate-300 font-bold uppercase tracking-tighter">{{ $log->hari_indonesia }}</td>
                         <td class="px-2 py-1.5 text-center border border-slate-300 font-mono">{{ $log->pin }}</td>
-                        <td class="px-2 py-1.5 text-left border border-slate-300 font-bold uppercase">{{ $log->employee->name ?? 'TIDAK TERDAFTAR' }}</td>
-                        <td class="px-2 py-1.5 text-center border border-slate-300 font-bold font-mono">{{ $log->timestamp->format('H:i:s') }}</td>
+                        <td class="px-2 py-1.5 text-left border border-slate-300 font-bold uppercase">{{ $log->employee_name }}</td>
+                        <td class="px-2 py-1.5 text-center border border-slate-300 font-bold font-mono">{{ $log->check_in_time ?? '-' }}</td>
+                        <td class="px-2 py-1.5 text-center border border-slate-300 font-bold font-mono">{{ $log->check_out_time ?? '-' }}</td>
                         <td class="px-2 py-1.5 text-center border border-slate-300">
-                            @php
-                                $types = ['0' => 'MASUK', '1' => 'KELUAR', '2' => 'ISTIRAHAT KELUAR', '3' => 'ISTIRAHAT MASUK', '4' => 'LEMBUR MASUK', '5' => 'LEMBUR KELUAR'];
-                                $typeName = $types[$log->type] ?? 'LAINNYA';
-                                $color = match((string)$log->type) {
-                                    '0','3','4' => 'text-emerald-700',
-                                    '1','2','5' => 'text-red-700',
-                                    default => 'text-slate-600'
-                                };
-                            @endphp
-                            <span class="{{ $log->is_record_duplicate ? '' : $color }} font-black text-[8px]">{{ $typeName }}</span>
-                        </td>
-                        <td class="px-2 py-1.5 text-center border border-slate-300">
-                            <div class="leading-tight">{{ $log->machine?->name ?? '-' }}</div>
-                            <div class="text-[7px] text-gray-400">{{ $log->machine?->officeLocation?->name ?? '-' }}</div>
-                        </td>
-                        <td class="px-2 py-1.5 text-center border border-slate-300">
-                            @if($log->is_record_duplicate)
-                                <span class="bg-amber-100 text-amber-800 text-[7px] px-1 rounded font-bold border border-amber-200">DUPLIKAT</span>
+                            @if($hasIn && $hasOut)
+                                <span class="text-emerald-700 font-black text-[8px]">HADIR LENGKAP</span>
+                            @elseif($hasIn || $hasOut)
+                                <span class="text-amber-700 font-black text-[8px]">HADIR PARSIAL</span>
                             @else
+                                <span class="text-slate-600 font-black text-[8px]">TIDAK ADA LOG</span>
+                            @endif
+                        </td>
+                        <td class="px-2 py-1.5 text-center border border-slate-300">
+                            <div class="leading-tight">{{ $log->machine_name ?? '-' }}</div>
+                            <div class="text-[7px] text-gray-400">{{ $log->office_location_name ?? '-' }}</div>
+                        </td>
+                        <td class="px-2 py-1.5 text-center border border-slate-300">
+                            @if($hasIn && $hasOut)
                                 <span class="text-emerald-600 text-[10px]">●</span>
+                            @else
+                                <span class="bg-amber-100 text-amber-800 text-[7px] px-1 rounded font-bold border border-amber-200">PERLU CEK</span>
                             @endif
                         </td>
                     </tr>
                     @empty
                     <tr>
-                        <td colspan="9" class="py-10 text-center italic text-gray-400 border">Sistem tidak menemukan data log absensi untuk filter ini.</td>
+                        <td colspan="10" class="py-10 text-center italic text-gray-400 border">Sistem tidak menemukan data log absensi untuk filter ini.</td>
                     </tr>
                     @endforelse
                 </tbody>
@@ -130,9 +133,9 @@
             <div class="text-[9px] italic text-gray-400">
                 <p>Keterangan:</p>
                 <ul class="list-disc pl-3">
-                    <li><b>Data Mentah</b>: Merupakan rekaman log asli dari mesin tanpa modifikasi.</li>
-                    <li><b>Duplikat</b>: Ditandai jika sistem menemukan scan berulang untuk tipe yang sama oleh pegawai yang sama di hari tersebut.</li>
-                    <li>Sistem hanya menggunakan scan pertama (untuk masuk) dan scan terakhir (untuk pulang) dalam hitungan laporan analisa.</li>
+                    <li><b>Data Rekap Harian</b>: Satu baris mewakili satu pegawai pada satu tanggal.</li>
+                    <li><b>Jam Masuk</b>: Diambil dari scan paling awal tipe masuk (0/3/4) pada hari tersebut.</li>
+                    <li><b>Jam Pulang</b>: Diambil dari scan paling akhir tipe keluar (1/2/5) pada hari tersebut.</li>
                 </ul>
                 <p class="mt-4 text-[8px]">Dicetak oleh: {{ auth()->user()->name }} | {{ now()->translatedFormat('d/m/Y H:i:s') }} WIB</p>
             </div>

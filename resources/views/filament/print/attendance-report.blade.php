@@ -61,65 +61,77 @@
                 <thead>
                     <tr class="bg-gray-100 text-[10px] font-bold">
                         <th class="py-2 px-2 border border-black text-center w-10">NO</th>
-                        <th class="py-2 px-2 border border-black">TANGGAL & WAKTU</th>
+                        <th class="py-2 px-2 border border-black">TANGGAL</th>
                         <th class="py-2 px-2 border border-black">PEGAWAI (PIN)</th>
-                        <th class="py-2 px-2 border border-black text-center">STATUS</th>
+                        <th class="py-2 px-2 border border-black text-center">JAM MASUK</th>
+                        <th class="py-2 px-2 border border-black text-center">JAM PULANG</th>
+                        <th class="py-2 px-2 border border-black text-center">STATUS HARIAN</th>
                         <th class="py-2 px-2 border border-black text-center">KETEPATAN</th>
                         <th class="py-2 px-2 border border-black">LOKASI</th>
-                        <th class="py-2 px-2 border border-black text-center">JARAK (M)</th>
+                        <th class="py-2 px-2 border border-black text-center">JARAK (M/P)</th>
                     </tr>
                 </thead>
                 <tbody class="text-[10px]">
                     @forelse($records as $index => $record)
                     @php 
-                        $isPermission = ($record->state === 'permission');
+                        $isPermission = (bool) ($record->is_permission ?? false);
+                        $checkInTime = $record->check_in_time ?? null;
+                        $checkOutTime = $record->check_out_time ?? null;
+                        $checkInStatus = $record->check_in_status ?? null;
+                        $checkOutStatus = $record->check_out_status ?? null;
+
+                        $mapStatus = function ($status) {
+                            return match($status) {
+                                'late' => 'TERLAMBAT',
+                                'early' => 'PULANG CEPAT',
+                                'on_time' => 'TEPAT WAKTU',
+                                default => '-',
+                            };
+                        };
                     @endphp
                     <tr class="border-b border-black {{ $isPermission ? 'bg-amber-50' : '' }}">
                         <td class="py-2 px-2 border-x border-black text-center">{{ $index + 1 }}</td>
                         <td class="py-2 px-2 border-x border-black font-semibold">
-                            {{ \Carbon\Carbon::parse($record->attendance_time)->translatedFormat('d/m/Y') }}
-                            @if(!$isPermission)
-                                <span class="block font-normal text-gray-500">{{ \Carbon\Carbon::parse($record->attendance_time)->format('H:i') }} WIB</span>
-                            @endif
+                            {{ \Carbon\Carbon::parse($record->attendance_date)->translatedFormat('d/m/Y') }}
                         </td>
                         <td class="py-2 px-2 border-x border-black">
                             <span class="font-bold border-b border-dotted border-gray-300">{{ $record->employee_name }}</span>
                             <span class="block text-gray-400">PIN: {{ $record->pin }}</span>
                         </td>
                         <td class="py-2 px-2 border-x border-black text-center uppercase font-bold text-[8px]">
-                            @if($isPermission)
+                            {{ $checkInTime ? $checkInTime . ' WIB' : '-' }}
+                        </td>
+                        <td class="py-2 px-2 border-x border-black text-center uppercase font-bold text-[8px]">
+                            {{ $checkOutTime ? $checkOutTime . ' WIB' : '-' }}
+                        </td>
+                        <td class="py-2 px-2 border-x border-black text-center uppercase font-bold text-[8px]">
+                            @if($isPermission && !$checkInTime && !$checkOutTime)
                                 <span class="text-amber-700">{{ $record->permission_name ?? 'IZIN/CUTI' }}</span>
+                            @elseif($checkInTime && $checkOutTime)
+                                HADIR LENGKAP
+                            @elseif($checkInTime || $checkOutTime)
+                                HADIR PARSIAL
                             @else
-                                {{ match($record->state) {
-                                    'in', 'check_in' => 'Masuk',
-                                    'out', 'check_out' => 'Keluar',
-                                    'dl_in' => 'Dinas Luar (M)',
-                                    'dl_out' => 'Dinas Luar (P)',
-                                    'ot_in' => 'Lembur (M)',
-                                    'ot_out' => 'Lembur (P)',
-                                    default => $record->state
-                                } }}
+                                -
                             @endif
                         </td>
                         <td class="py-2 px-2 border-x border-black text-center font-bold">
-                            @if($isPermission)
+                            @if($isPermission && !$checkInTime && !$checkOutTime)
                                 <span class="text-amber-600 italic">IZIN RESMI</span>
                             @else
-                                @if($record->attendance_status === 'late')
-                                    <span class="text-red-700">TERLAMBAT</span>
-                                @elseif($record->attendance_status === 'early')
-                                    <span class="text-amber-600">PLG CEPAT</span>
-                                @else
-                                    <span class="text-emerald-700">TEPAT WAKTU</span>
-                                @endif
+                                <span class="block text-[8px] text-slate-700">M: {{ $mapStatus($checkInStatus) }}</span>
+                                <span class="block text-[8px] text-slate-700">P: {{ $mapStatus($checkOutStatus) }}</span>
                             @endif
                         </td>
-                        <td class="py-2 px-2 border-x border-black text-[9px]">{{ $record->officeLocation->name ?? '-' }}</td>
-                        <td class="py-2 px-2 border-x border-black text-center">{{ $record->distance_from_office ?? '-' }}</td>
+                        <td class="py-2 px-2 border-x border-black text-[9px]">{{ $record->location_name ?? '-' }}</td>
+                        <td class="py-2 px-2 border-x border-black text-center text-[8px]">
+                            M: {{ $record->check_in_distance ?? '-' }}<br>
+                            P: {{ $record->check_out_distance ?? '-' }}
+                        </td>
                     </tr>
                     @empty
                     <tr>
-                        <td colspan="7" class="py-10 text-center italic text-gray-400">Pencarian data tidak ditemukan untuk kriteria ini.</td>
+                        <td colspan="9" class="py-10 text-center italic text-gray-400">Pencarian data tidak ditemukan untuk kriteria ini.</td>
                     </tr>
                     @endforelse
                 </tbody>
