@@ -599,7 +599,10 @@ Route::middleware(['auth'])->group(function () {
                 $pins = \App\Models\Employee::whereIn('id', $ids)->pluck('pin')->filter()->toArray();
                 if (!empty($pins)) $q->whereIn('pin', $pins);
             })
-            ->when($request->attendance_machine_id, fn($q, $id) => $q->where('attendance_machine_id', $id))
+            ->when($request->attendance_machine_id, function ($q, $ids) {
+                $ids = is_array($ids) ? $ids : [$ids];
+                $q->whereIn('attendance_machine_id', $ids);
+            })
             ->orderBy('timestamp', 'asc');
 
         $logs = $query->get();
@@ -683,7 +686,11 @@ Route::middleware(['auth'])->group(function () {
                     ? (count($request->employee_id) === 1 ? \App\Models\Employee::find($request->employee_id[0])?->name : "Beberapa Pegawai (" . count($request->employee_id) . " Orang)")
                     : \App\Models\Employee::find($request->employee_id)?->name
             ) : false,
-            'singleMachine' => $request->filled('attendance_machine_id') ? \App\Models\AttendanceMachine::find($request->attendance_machine_id)?->name : false,
+            'singleMachine' => $request->filled('attendance_machine_id') ? (
+                is_array($request->attendance_machine_id)
+                    ? (\App\Models\AttendanceMachine::whereIn('id', $request->attendance_machine_id)->pluck('name')->values()->join(', '))
+                    : \App\Models\AttendanceMachine::find($request->attendance_machine_id)?->name
+            ) : false,
         ]);
     })->name('attendance.logs.report.pdf');
 });

@@ -251,6 +251,7 @@ class AttendanceMachineLogResource extends Resource
                                     ->label('Mesin Absensi')
                                     ->options(\App\Models\AttendanceMachine::pluck('name', 'id'))
                                     ->placeholder('Semua Mesin')
+                                    ->multiple()
                                     ->searchable(),
                             ]),
                         Forms\Components\Select::make('report_type')
@@ -297,7 +298,10 @@ class AttendanceMachineLogResource extends Resource
                                     $pins = \App\Models\Employee::whereIn('id', $ids)->pluck('pin')->filter()->toArray();
                                     if (!empty($pins)) $q->whereIn('pin', $pins);
                                 })
-                                ->when($data['attendance_machine_id'], fn($q, $id) => $q->where('attendance_machine_id', $id))
+                                ->when($data['attendance_machine_id'], function ($q, $ids) {
+                                    $ids = is_array($ids) ? $ids : [$ids];
+                                    $q->whereIn('attendance_machine_id', $ids);
+                                })
                                 ->orderBy('timestamp', 'desc');
 
                             $records = $query->get();
